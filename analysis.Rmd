@@ -1,0 +1,479 @@
+---
+title: 'Technical Appendix: Factors Associated with Building Energy Use Intensity
+  in Seattle'
+author: "Xiang He & Ryan Simonds"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    toc_depth: 4
+  pdf_document:
+    toc: true
+    toc_depth: '4'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 4.5)
+```
+
+```{r packages}
+# Run once if any are missing:
+library(car)        # vif()
+library(lmtest)     # bptest(), dwtest(), coeftest()
+library(sandwich)   # vcovHC() robust standard errors
+library(leaps)      # regsubsets() best subsets
+```
+
+# 1. Problem Statement
+
+See Section 1 of the management report for the business question and study objectives. This appendix provides the supporting R code and output.
+
+# 2. Data Description
+
+## 2.1 Data Source and Variables
+
+### 2.1.1 Load the Data
+
+```{r load}
+raw <- read.csv("data/building-energy-benchmark-data.csv",
+                check.names = FALSE, stringsAsFactors = FALSE)
+dim(raw)
+head(raw)
+colnames(raw)
+```
+
+### 2.1.2 Keep 2025 and Select Variables
+
+Numbers in the file are stored as text with commas (e.g. "88,434"), so `to_num()` strips the commas before converting.
+
+```{r select}
+to_num <- function(x) as.numeric(gsub(",", "", x))
+
+bldg <- data.frame(
+  ID           = raw$OSEBuildingID,
+  Year         = raw$DataYear,
+  Compliance   = raw$ComplianceStatus,
+  Demolished   = raw$Demolished,
+  SiteEUI      = to_num(raw$`SiteEUI(kBtu/sf)`),      # Y
+  BuildingType = raw$LargestPropertyUseType,
+  Neighborhood = raw$Neighborhood,
+  GFA          = to_num(raw$PropertyGFATotal),
+  YearBuilt    = to_num(raw$YearBuilt),
+  Floors       = to_num(raw$NumberofFloors)
+)
+
+bldg <- subset(bldg, Year == 2025)
+nrow(bldg)   # should be 3,610
+```
+
+> **Do not use as predictors:** ENERGYSTARScore, SourceEUI, SiteEnergyUse, Electricity, NaturalGas, GHG emissions. They are calculated from energy use, so they would leak the answer into the model.
+
+## 2.2 Data Cleaning
+
+### 2.2.1 Filter Observations
+
+Record how many rows each step removes. The report's Data Description section needs these numbers.
+
+```{r clean}
+n_start <- nrow(bldg)
+
+bldg <- subset(bldg, Compliance == "Compliant")                  # step 1: keep verified, 
+n1 <- nrow(bldg)                                                 #         compliant responses
+
+bldg <- subset(bldg, Demolished != "TRUE")                       # step 2: drop demolished 
+n2 <- nrow(bldg)                                                 #         buildings                     
+
+bldg <- subset(bldg, !is.na(SiteEUI) & SiteEUI > 0)              # step 3: drop missing or
+n3 <- nrow(bldg)                                                 #         zero energy use
+
+bldg <- subset(bldg, GFA > 0 & Floors > 0 & !is.na(YearBuilt))   # step 4: drop missing 
+n4 <- nrow(bldg)                                                 #         size/floor/year
+
+bldg <- subset(bldg, log(SiteEUI) >= 0 & log(SiteEUI) <= 7)      # step 5: drop implausible EUI 
+n5 <- nrow(bldg)                                                 #         (<1 or >1,000)
+
+data.frame(step = c("2025 rows", "Compliant only", "Not demolished",
+                    "Valid Site EUI", "Valid GFA / floors / year",
+                    "Implausible EUI"),
+           rows = c(n_start, n1, n2, n3, n4, n5))
+```
+
+### 2.2.2 Set Up Categorical Variables
+
+```{r factors}
+# Group the 65 detailed use types into 11 building types
+grp <- list(
+  "Office"               = c("Office", "Financial Office", "Bank Branch", "Courthouse"),
+  "Multifamily"          = c("Multifamily Housing"),
+  "Lodging & Care"       = c("Hotel", "Senior Living Community", "Residence Hall/Dormitory",
+                             "Other - Lodging/Residential", "Residential Care Facility",
+                             "Prison/Incarceration"),
+  "Education"            = c("K-12 School", "College/University", "Pre-school/Daycare",
+                             "Adult Education", "Library"),
+  "Warehouse & Storage"  = c("Non-Refrigerated Warehouse", "Self-Storage Facility",
+                             "Distribution Center", "Parking"),
+  "Retail"               = c("Retail Store", "Strip Mall", "Enclosed Mall", "Other - Mall",
+                             "Vehicle Dealership", "Wholesale Club/Supercenter",
+                             "Convenience Store without Gas Station",
+                             "Personal Services (Health/Beauty, Dry Cleaning, etc)"),
+  "Food Sales & Service" = c("Supermarket/Grocery Store", "Restaurant", "Other - Restaurant/Bar",
+                             "Food Service", "Refrigerated Warehouse"),
+  "Healthcare & Lab"     = c("Hospital (General Medical & Surgical)", "Other/Specialty Hospital",
+                             "Medical Office", "Urgent Care/Clinic/Other Outpatient",
+                             "Outpatient Rehabilitation/Physical Therapy", "Laboratory"),
+  "Industrial & Tech"    = c("Data Center", "Manufacturing/Industrial Plant",
+                             "Vehicle Repair Services", "Energy/Power Station", "Other - Utility"),
+  "Assembly & Recreation"= c("Worship Facility", "Other - Recreation",
+                             "Other - Entertainment/Public Assembly", "Fitness Center/Health Club/Gym",
+                             "Museum", "Social/Meeting Hall", "Performing Arts", "Ice/Curling Rink",
+                             "Stadium (Open)", "Convention Center", "Movie Theater", "Indoor Arena",
+                             "Aquarium", "Bowling Alley")
+)
+lookup <- setNames(rep(names(grp), lengths(grp)), unlist(grp))
+
+bldg$BuildingType <- unname(lookup[bldg$BuildingType])
+bldg$BuildingType[is.na(bldg$BuildingType)] <- "Other"   # anything not listed
+
+bldg$BuildingType <- factor(bldg$BuildingType)
+bldg$Neighborhood <- factor(bldg$Neighborhood)
+
+table(bldg$BuildingType)
+table(bldg$Neighborhood)
+
+# Choose the base (reference) categories. Every dummy coefficient is compared to these.
+bldg$BuildingType <- relevel(bldg$BuildingType, ref = "Office")
+bldg$Neighborhood <- relevel(bldg$Neighborhood, ref = "DOWNTOWN")
+
+# Building age is easier to interpret than year built
+bldg$Age <- 2025 - bldg$YearBuilt
+
+# Centered age (used later to fix multicollinearity)
+bldg$AgeC <- bldg$Age - mean(bldg$Age)
+
+summary(bldg)
+```
+
+# 3. Modeling Process
+
+## 3.1 Exploratory Data Analysis
+
+### 3.1.1 Distribution of Y
+
+```{r eda-y}
+par(mfrow = c(1, 2))
+hist(bldg$SiteEUI, breaks = 50, col = "steelblue",
+     main = "Site EUI", xlab = "kBtu per sq ft")
+hist(log(bldg$SiteEUI), breaks = 50, col = "steelblue",
+     main = "log(Site EUI)", xlab = "log kBtu per sq ft")
+par(mfrow = c(1, 1))
+```
+
+### 3.1.2 Y versus the Quantitative Predictors
+
+```{r eda-x}
+# The raw plots are stretched out because a small number of buildings have much higher Site EUI 
+# than the rest (the data is right-skewed). Taking the log of Site EUI spreads the data out so 
+# the patterns are easier to see, so we use log(Site EUI) going forward.
+
+par(mfrow = c(1, 3))
+plot(bldg$GFA, bldg$SiteEUI, pch = 20, col = "gray40",            # floor area scatter plot
+     xlab = "Floor area (sq ft)", ylab = "Site EUI")
+plot(bldg$Age, bldg$SiteEUI, pch = 20, col = "gray40",            # building age (years) scatter plot
+     xlab = "Building age (years)", ylab = "Site EUI")
+plot(bldg$Floors, bldg$SiteEUI, pch = 20, col = "gray40",         # number of floors scatter plot
+     xlab = "Number of floors", ylab = "Site EUI")
+par(mfrow = c(1, 1))
+```
+
+The floor area and number of floors scatter plots show a fan pattern, as seen with a long tail to the right (right-skewed). Following Tukey's bulging rule, this calls for a log transformation of both variables. The building age plot shows no clear bend or curve, so we leave age untransformed.
+
+### 3.1.3 Y by the Qualitative Predictors
+
+```{r eda-cat, fig.height = 5}
+# As with the scatter plots, a few very high Site EUI values squash the boxplots, so we plot 
+# log(Site EUI) to compare building types and neighborhoods more clearly.
+
+par(mar = c(9, 4, 2, 1))
+boxplot(SiteEUI ~ BuildingType, data = bldg, las = 2, col = "lightgray",     # building type box plot
+        xlab = "", ylab = "Site EUI", main = "Site EUI by Building Type")
+boxplot(SiteEUI ~ Neighborhood, data = bldg, las = 2, col = "lightgray",     # neighborhood box plot
+        xlab = "", ylab = "Site EUI", main = "Site EUI by Neighborhood")
+par(mar = c(5, 4, 4, 2))
+```
+
+### 3.1.4 Correlations
+
+```{r eda-cor}
+round(cor(bldg[, c("SiteEUI", "GFA", "Age", "Floors")]), 2)
+```
+
+## 3.2 Model Formulation and Variable Selection
+
+Hypotheses from business logic:
+
+- **Building type:** We expect building use to be the strongest driver of energy intensity. Buildings with energy-heavy operations (healthcare and labs, food sales with refrigeration and cooking, data centers) should use far more energy per square foot than offices. Warehouses and storage, which are mostly unheated open space, should use less.
+- **Age:** We expect older buildings to use more energy per square foot because of older insulation, windows, and heating systems. However, many older buildings have been renovated, so the effect may be small.
+- **Size (GFA) and floors:** Larger buildings may be more efficient per square foot because shared systems (heating, cooling) serve more space. Taller buildings have less roof and outer wall per square foot, so they may lose less heat. We expect both to lower energy intensity slightly.
+- **Neighborhood:** We expect some differences by location, reflecting the mix and density of buildings in each area, but a smaller effect than building type.
+- **Possible interaction:** We expect the effect of age to differ by building type. Aging may matter more for buildings with heavy equipment and constant operation (like healthcare) than for buildings with simpler systems (like apartments or storage).
+
+### 3.2.1 Full Model
+
+```{r full-model}
+# Start simple; switch to log(SiteEUI) and/or log(GFA) if the EDA supports it
+m_full <- lm(SiteEUI ~ GFA + Age + Floors + BuildingType + Neighborhood ,
+             data = bldg)
+summary(m_full)
+```
+
+### 3.2.2 Functional Form
+
+```{r alt-models}
+## M1: log-lin
+M1 <- lm(log(SiteEUI) ~ GFA + Age + Floors + BuildingType + Neighborhood, data = bldg)                         
+
+## M2: log GFA
+M2 <- lm(log(SiteEUI) ~ log(GFA) + Age + Floors + BuildingType + Neighborhood, data = bldg)                   
+
+## M3: log Floors
+M3 <- lm(log(SiteEUI) ~ GFA + Age + log(Floors) + BuildingType + Neighborhood, data = bldg)                   
+
+## M4: log GFA + log Floors
+M4 <- lm(log(SiteEUI) ~ log(GFA) + Age + log(Floors) + BuildingType + Neighborhood,
+         data = bldg)              
+
+## M5: log GFA + Age squared
+M5 <- lm(log(SiteEUI) ~ log(GFA) + Age + I(Age^2) + Floors + BuildingType + Neighborhood, 
+         data = bldg)        
+
+## M6: log GFA + log Floors + Age squared
+M6 <- lm(log(SiteEUI) ~ log(GFA) + Age + I(Age^2) + log(Floors) + BuildingType + Neighborhood, 
+         data = bldg)    
+
+## M7: log GFA + Floors squared
+M7 <- lm(log(SiteEUI) ~ log(GFA) + Age + Floors + I(Floors^2) + BuildingType + Neighborhood, 
+         data = bldg)     
+
+# compare models in 1 table
+models <- list(M1 = M1, M2 = M2, M3 = M3, M4 = M4, M5 = M5, M6 = M6, M7 = M7)
+data.frame(
+  model = names(models),
+  adjR2 = round(sapply(models, function(m) summary(m)$adj.r.squared), 4),
+  AIC   = round(sapply(models, AIC), 1)
+)
+```
+
+### 3.2.3 Interaction Models
+
+```{r}
+## M8: does the age effect differ by building type?
+M8 <- lm(log(SiteEUI) ~ log(GFA) + Age + log(Floors) + BuildingType + Neighborhood +
+           BuildingType:Age, data = bldg)       
+
+## M9: does the size effect differ by building type?
+M9 <- lm(log(SiteEUI) ~ log(GFA) + Age + log(Floors) + BuildingType + Neighborhood + 
+           BuildingType:log(GFA), data = bldg)  
+anova(M8)
+anova(M9)
+```
+
+### 3.2.4 Testing Interaction Terms
+
+```{r}
+## M10: both interactions
+M10 <- lm(log(SiteEUI) ~ log(GFA) + Age + log(Floors) + BuildingType + Neighborhood + 
+            BuildingType:Age + BuildingType:log(GFA), data = bldg)  
+
+anova(M8, M10)   # does the GFA interaction add anything beyond the Age one?
+anova(M9, M10)   # does the Age interaction add anything beyond the GFA one?
+
+## How much does each actually improve fit?
+data.frame(
+  model = c("M4 (none)", "M8 (Age int)", "M9 (GFA int)", "M10 (both)"),
+  adjR2 = round(sapply(list(M4, M8, M9, M10), function(m) summary(m)$adj.r.squared), 4)
+)
+# results show that the GFA interaction does not add much once the age 
+# interaction is in, thus, keep M8 model
+```
+
+### 3.2.5 Compare all Models
+
+```{r}
+models <- list(M1 = M1, 
+               M2 = M2, 
+               M3 = M3, 
+               M4 = M4, 
+               M5 = M5, 
+               M6 = M6, 
+               M7 = M7, 
+               M8 = M8, 
+               M9 = M9, 
+               M10 = M10)
+df <- data.frame(
+  model = names(models),
+  adjR2 = round(sapply(models, function(m) summary(m)$adj.r.squared), 4),
+  AIC   = round(sapply(models, AIC), 1)
+)
+df[order(df$AIC), ]
+# M8 has the highest adjR2 and lowest AIC, full model is now M8
+```
+
+### 3.2.5 Variable Selection
+
+#### 3.2.5.1 Stepwise Regression
+
+```{r stepwise}
+m_step <- step(M8, direction = "both", trace = 0)
+summary(m_step)
+formula(m_step)
+```
+
+#### 3.2.5.2 Best Subsets Regression
+
+```{r best-subsets}
+bs <- regsubsets(log(SiteEUI) ~ log(GFA) + Age + log(Floors) + BuildingType + Neighborhood + 
+                   BuildingType:Age,
+                 data = bldg, nvmax = 25)
+bs_sum <- summary(bs)
+data.frame(size = 1:length(bs_sum$adjr2),
+           adjR2 = round(bs_sum$adjr2, 3),
+           BIC   = round(bs_sum$bic, 1))
+which.max(bs_sum$adjr2)
+which.min(bs_sum$bic)
+```
+
+### 3.2.6 Final Model Selection
+
+```{r final-pre}
+m_final <- M8
+summary(m_final)
+```
+
+## 3.3 Model Diagnostics and Remedies
+
+### 3.3.1 Multicollinearity (VIF)
+
+```{r vif}
+vif(m_final)   # with factors, look at GVIF^(1/(2*Df)); above ~ 2.2 to 3 is a concern
+
+# Remedy: refit with centered age
+M8c <- lm(log(SiteEUI) ~ log(GFA) + AgeC + log(Floors) + BuildingType +
+            Neighborhood + BuildingType:AgeC, data = bldg)
+vif(M8c)
+summary(M8c)$adj.r.squared   # same fit as M8
+
+m_final <- M8c
+```
+
+### 3.3.2 Residual Plots and Heteroscedasticity
+
+```{r resid-plots, fig.height = 6}
+par(mfrow = c(2, 2))
+plot(m_final)
+par(mfrow = c(1, 1))
+```
+
+```{r bp-test}
+bptest(m_final)   # Breusch-Pagan: small p-value = heteroscedasticity
+```
+
+Since heteroscedasticity is present, logging the Y variable will help with this problem. 
+
+### 3.3.3 Autocorrelation
+
+This is cross-sectional data (one row per building, not ordered in time), so autocorrelation is not expected. Run the test to document the check:
+
+```{r dw-test}
+dwtest(m_final)   # DW near 2 = no autocorrelation
+```
+
+## 3.4 Model Validation and Predictive Performance
+
+Split the data, fit the final model on the training set, and check prediction error on the held-out test set.
+
+```{r}
+set.seed(441)
+
+# Split data into training and test sets
+train_rows <- sample(seq_len(nrow(bldg)),
+                     size = round(0.7 * nrow(bldg)))
+
+train <- bldg[train_rows, ]
+test  <- bldg[-train_rows, ]
+
+# Fit the model using training data
+m_train <- lm(formula(m_final), data = train)
+
+# Generate predictions
+pred_train <- predict(m_train, newdata = train)
+pred_test  <- predict(m_train, newdata = test)
+
+# Evaluate model performance on the log scale
+rmse <- function(actual, predicted) {
+  sqrt(mean((actual - predicted)^2))
+}
+
+r2 <- function(actual, predicted) {
+  1 - sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2)
+}
+
+data.frame(
+  set = c("Training", "Test"),
+  RMSE = c(
+    rmse(log(train$SiteEUI), pred_train),
+    rmse(log(test$SiteEUI), pred_test)
+  ),
+  R2 = c(
+    r2(log(train$SiteEUI), pred_train),
+    r2(log(test$SiteEUI), pred_test)
+  )
+)
+```
+
+# 4. Results and Interpretation
+
+The final model output and HC1 robust coefficient estimates below support Report Sections 4.1–4.3.
+
+```{r final}
+summary(m_final)
+
+coeftest(m_final, vcov = vcovHC(m_final, type = "HC1"))
+```
+
+## 4.1 Building Size and Number of Floors
+
+See the log(GFA) and log(Floors) coefficients in the robust output above (Report Table 4).
+
+## 4.2 Building Type and Age
+
+See the Age coefficient and BuildingType:Age interaction terms in the robust output above (Report Table 5).
+
+## 4.3 Neighborhood Differences
+
+See the Neighborhood coefficients in the robust output above.
+
+# 5. Conclusion and Management Recommendations
+
+The management recommendations are presented in Section 5 of the report.
+
+## 5.1 Establish Energy Benchmarks by Building Type
+
+See Report Section 5.1.
+
+## 5.2 Conduct Targeted Energy Efficiency Assessments
+
+See Report Section 5.2.
+
+## 5.3 Collect More Detailed Building Operational Data
+
+See Report Section 5.3.
+
+# Data Source
+
+City of Seattle. (n.d.). *Building Energy Benchmarking Data, 2015–Present* [Data set]. Data.gov.
+
+<https://catalog.data.gov/dataset/building-energy-benchmarking-data-2015-present>
